@@ -28,11 +28,11 @@ The **Unibase AIP SDK** is a unified Python library that provides two core capab
 - **Python**: 3.10 or higher
 - **Package Manager**: `uv` (recommended) or `pip`
 
-Install straight from git (the package is not on PyPI yet):
-
 ```bash
-pip install git+https://github.com/unibaseio/aip-python-sdk.git
+pip install unibase-aip-sdk
 ```
+
+The import name is `aip_sdk`. What changed in each version is in [CHANGELOG.md](CHANGELOG.md).
 
 Or clone it for local development, which gives you the `examples/` too:
 
