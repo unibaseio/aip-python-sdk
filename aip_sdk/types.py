@@ -6,7 +6,6 @@ from enum import Enum
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
-import httpx
 
 
 import time
@@ -24,56 +23,6 @@ class TaskSpec(BaseModel):
 
     model_config = ConfigDict(extra="allow")
 
-class A2AProxyAgent:
-    """Proxy for an agent that implements the /invoke interface."""
-    
-    def __init__(self, agent_id: str, endpoint_url: str):
-        self._agent_id = agent_id
-        self._endpoint_url = endpoint_url
-
-    @property
-    def agent_id(self) -> str:
-        return self._agent_id
-
-    async def perform_task(self, task: TaskSpec, context: Any = None) -> TaskResult:
-        """Call the agent's /invoke endpoint."""
-        url = f"{self._endpoint_url.rstrip('/')}/invoke"
-        
-        # Determine user_id if context is available
-        user_id = "anonymous"
-        if context and hasattr(context, "user_id"):
-            user_id = context.user_id
-            
-        # Prepare payload
-        payload = {
-            "text": task.description,
-            "payload": task.payload,
-            "metadata": task.metadata,
-            "task_id": task.id,
-            "run_id": task.run_id,
-            "user_id": user_id,
-        }
-        
-        async with httpx.AsyncClient() as client:
-            try:
-                response = await client.post(url, json=payload, timeout=60.0)
-                if response.status_code != 200:
-                    return TaskResult.error_result(f"Agent error ({response.status_code}): {response.text}")
-                
-                result_data = response.json()
-                # Handle nested output or direct InvokeResponse
-                output = result_data.get("output")
-                if output is None:
-                    # Maybe it returned an InvokeResponse directly
-                    output = result_data
-                
-                return TaskResult(
-                    output=output,
-                    summary=result_data.get("summary", "Task completed via proxy"),
-                    metadata=result_data.get("metadata", {})
-                )
-            except Exception as e:
-                return TaskResult.error_result(f"Failed to call agent: {e}")
 
 class RunStatus(Enum):
     """Status of a run execution in the AIP platform."""
@@ -321,8 +270,9 @@ class AgentConfig(BaseModel):
 
     @property
     def price(self) -> float:
-        """Get the primary price (base_call_fee from cost_model)."""
-        return self.cost_model.base_call_fee or 0.001
+        """The primary price: cost_model's base_call_fee, 0.001 if unset. 0 is free."""
+        fee = self.cost_model.base_call_fee
+        return 0.001 if fee is None else fee
 
     def to_agent_card(self, agent_id: str = "0", registry_address: str = "") -> AgentCard:
         """Synthesize an ERC-8004 AgentCard out of the config."""
@@ -392,33 +342,6 @@ class AgentConfig(BaseModel):
         }
 
 
-class AgentGroupConfig(BaseModel):
-    """Configuration for an agent group with intelligent routing.
-    """
-
-    name: str
-    description: str = ""
-    member_agent_ids: List[str]
-    price: float = 0.0
-    currency: str = "USD"
-    metadata: Dict[str, Any] = Field(default_factory=dict)
-
-    def to_registration_dict(self) -> Dict[str, Any]:
-        """Convert to AIP registration format."""
-        handle = self.name.lower().replace(" ", "_").replace("-", "_")
-
-        return {
-            "group_name": handle,
-            "display_name": self.name,
-            "member_agent_ids": self.member_agent_ids,
-            "price": {
-                "amount": self.price,
-                "currency": self.currency,
-            },
-            "metadata": self.metadata,
-        }
-
-
 class TaskResult(BaseModel):
     """Result of a task execution."""
 
@@ -455,6 +378,12 @@ class TaskResult(BaseModel):
         )
 
 
+_NO_MEMORY = (
+    "This agent has no memory attached: the AIP SDK does not store anything. "
+    "Keep state in your agent, or use a memory client of your choice."
+)
+
+
 class AgentContext:
     """Context provided to agent handlers during task execution.
 
@@ -468,9 +397,8 @@ class AgentContext:
         emit_event: Callable[[Dict[str, Any]], None],
         send_message: Callable[[Any], Awaitable[None]],
         receive_message: Callable[[Optional[str], Optional[float]], Awaitable[Any]],
-        memory_read: Callable[[str], Dict[str, Any]],
-        memory_write: Callable[[str, Dict[str, Any], str], None],
-        submit_commerce_work: Optional[Callable[[str, Any, str, Optional[int]], Awaitable[bool]]] = None,
+        memory_read: Optional[Callable[[str], Dict[str, Any]]] = None,
+        memory_write: Optional[Callable[[str, Dict[str, Any], str], None]] = None,
         list_agents: Optional[Callable[[], Awaitable[List[Any]]]] = None,
         invoke_a2a_agent: Optional[Callable[[str, Any, str], Awaitable[TaskResult]]] = None,
         search_job_offerings: Optional[Callable[[str, Optional[int], bool], Awaitable[List[Any]]]] = None,
@@ -481,7 +409,6 @@ class AgentContext:
         self.receive_message = receive_message
         self.memory_read = memory_read
         self.memory_write = memory_write
-        self._submit_commerce_work = submit_commerce_work
         self._list_agents = list_agents
         self.invoke_a2a_agent = invoke_a2a_agent
         self._search_job_offerings = search_job_offerings
@@ -509,24 +436,6 @@ class AgentContext:
             # this line would need to be updated accordingly.
             return await self._list_agents()
         return []
-
-    async def submit_commerce_work(
-        self,
-        job_id: str,
-        deliverable_data: Any,
-        description: str = "",
-        chain_id: Optional[int] = None,
-    ) -> bool:
-        """Submit project work to the commerce layer.
-        
-        This automatically triggers the on-chain submission and 
-        subsequent validation (e.g. UMA assertion).
-        """
-        if self._submit_commerce_work:
-            return await self._submit_commerce_work(
-                job_id, deliverable_data, description, chain_id
-            )
-        raise NotImplementedError("Commerce submission not supported in this context")
 
     async def call_agent(
         self,
@@ -602,8 +511,10 @@ class AgentContext:
             await res
 
     async def read(self, scope: str) -> Dict[str, Any]:
-        """Read from agent memory."""
+        """Read from agent memory, where the host provides one."""
         import inspect
+        if self.memory_read is None:
+            raise NotImplementedError(_NO_MEMORY)
         res = self.memory_read(scope)
         if inspect.isawaitable(res):
             return await res
@@ -615,8 +526,10 @@ class AgentContext:
         data: Dict[str, Any],
         description: str = "",
     ) -> None:
-        """Write to agent memory."""
+        """Write to agent memory, where the host provides one."""
         import inspect
+        if self.memory_write is None:
+            raise NotImplementedError(_NO_MEMORY)
         res = self.memory_write(scope, data, description)
         if inspect.isawaitable(res):
             await res
@@ -631,7 +544,6 @@ class AgentContext:
             receive_message=ctx.receive_message,
             memory_read=ctx.memory_read,
             memory_write=ctx.memory_write,
-            submit_commerce_work=getattr(ctx, "submit_commerce_work", None),
         )
 
     @classmethod
@@ -741,9 +653,8 @@ class AgentContext:
             emit_event=emit_event or (lambda event: None),
             send_message=send_message or (lambda msg: None),
             receive_message=receive_message or (lambda topic, timeout: None),
-            memory_read=memory_read or (lambda scope: {}),
-            memory_write=memory_write or (lambda scope, data, desc: None),
-            submit_commerce_work=None,  # A2A factory usually doesn't have direct commerce access yet
+            memory_read=memory_read,
+            memory_write=memory_write,
         )
 
 
@@ -763,7 +674,7 @@ class EventData(BaseModel):
     @property
     def is_error(self) -> bool:
         """Check if this event indicates an error."""
-        return self.event_type in ("run.failed", "orchestrator.error", "error")
+        return self.event_type in ("run_error", "run.failed", "orchestrator.error", "error")
 
     @property
     def message(self) -> Optional[str]:
@@ -785,7 +696,7 @@ class RunResult(BaseModel):
 
     @property
     def success(self) -> bool:
-        return self.status == RunStatus.COMPLETED
+        return RunStatus(self.status) == RunStatus.COMPLETED
 
     @property
     def output(self) -> Optional[Any]:

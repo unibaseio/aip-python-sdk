@@ -1,10 +1,11 @@
 """A2A Protocol Server."""
 
 from ag_ui.core import UserMessage
-from typing import Optional, Callable, AsyncIterator, Dict, Any
+from typing import Optional, Callable, AsyncIterator, Dict, Any, List
 from contextlib import asynccontextmanager
 import json
 import asyncio
+import logging
 import uuid
 from datetime import datetime
 
@@ -83,6 +84,8 @@ class A2AServer:
         self._gateway_tokens: Dict[str, str] = {}
         # Per-chain registrations: list of (chain_id, agent_id) tuples.
         self._registrations: List[tuple] = []
+        for result in (registration_config or {}).get("registrations", []):
+            self._add_registration(result)
         self._aip_client = None
 
         # Gateway polling state
@@ -92,6 +95,17 @@ class A2AServer:
 
         # Create FastAPI app
         self._app = None
+
+    def _add_registration(self, result: Dict[str, Any], chain_id: Optional[int] = None) -> None:
+        """Remember what POST /agents/register returned for one chain."""
+        agent_id = result["agent_id"]
+        if chain_id is None:  # chain-scoped ids start with the chain: 56:0x…:7
+            chain = agent_id.split(":", 1)[0]
+            chain_id = int(chain) if chain.isdigit() else None
+        if result.get("gateway_token"):
+            self._gateway_tokens[agent_id] = result["gateway_token"]
+        self._registrations.append((chain_id, agent_id))
+        self._agent_id = self._registrations[0][1]
 
     def _serialize_agent_card(self) -> Dict[str, Any]:
         """Serialize agent card to dict using Pydantic."""
@@ -786,21 +800,6 @@ class A2AServer:
 
         self._tasks[task_id] = task
 
-        # Return Task object (standard A2A protocol)
-        # Add AIP events to task metadata
-        aip_events = await self._get_aip_events()
-        if aip_events:
-            task_metadata = task.metadata or {}
-            task_metadata["aip_events"] = aip_events
-            task = Task(
-                id=task.id,
-                context_id=task.context_id,
-                status=task.status,
-                history=task.history,
-                artifacts=task.artifacts,
-                metadata=task_metadata,
-            )
-
         return self._serialize_task(task)
 
     async def _handle_message_stream(
@@ -984,7 +983,6 @@ class A2AServer:
         aip_endpoint = config.get("aip_endpoint", get_default_aip_endpoint())
         handle = config.get("handle")
 
-        logger.info(f"[DEBUG] Registration config endpoint_url: {config.get('endpoint_url')}")
         logger.info(f"Registering agent with AIP platform at {aip_endpoint}")
         logger.info(f"  User ID: {user_id}")
         logger.info(f"  Handle: erc8004:{handle}")
@@ -1025,7 +1023,7 @@ class A2AServer:
             # ERC-8004 identity and returns its own chain-scoped agent ID. A
             # failure on one chain is logged and skipped so the others come up.
             chain_ids = config.get("chain_ids") or [config.get("chain_id", 97)]
-            registrations = []
+            self._registrations = []
             for chain_id in chain_ids:
                 agent_config = AgentConfig(
                     name=config["name"],
@@ -1046,48 +1044,33 @@ class A2AServer:
                         agent_config,
                         user_id=user_id,
                         privy_token=privy_token,
-                        signature=config.get("signature"),
-                        message=config.get("message"),
+                        # Signs a fresh one-time message for every chain.
+                        wallet_key=config.get("wallet_key"),
                     )
                 except Exception as e:
                     logger.warning(f"AIP registration failed on chain {chain_id} (skipping): {e}")
                     continue
-                agent_id = result.get("agent_id", f"{chain_id}:erc8004:{handle}")
-                if result.get("gateway_token"):
-                    self._gateway_tokens[agent_id] = result["gateway_token"]
-                registrations.append((chain_id, agent_id))
-                logger.info(f"Agent registered on chain {chain_id}: {agent_id}")
-
-            self._registrations = registrations
-            if registrations:
-                self._agent_id = registrations[0][1]
+                self._add_registration(result, chain_id)
+                logger.info(f"Agent registered on chain {chain_id}: {result['agent_id']}")
 
         except Exception as e:
             logger.warning(f"AIP registration failed (agent will run without registration): {e}")
             # Don't fail startup - agent can still work without platform registration
 
     def _start_polling(self, use_job_queue: bool):
-        """Launch the gateway polling loops.
+        """Launch one gateway polling loop per registered chain.
 
-        In job-queue mode, start one loop per registered chain (each chain has
-        its own chain-scoped agent_id and job queue); in task-queue mode, start
-        a single loop keyed by handle. Falls back to a single handle-keyed loop
-        when there are no registrations (registration disabled or all failed).
+        Each chain's registration has its own agent_id, queue and token. Without
+        a registration there is no token, so the gateway will normally refuse;
+        a single loop keyed by handle is still started for local development.
         """
-        handle = self.registration_config.get("handle")
-        if not use_job_queue:
+        queues = [(agent_id, chain_id) for chain_id, agent_id in self._registrations]
+        if not queues:
+            logger.warning("Agent is not registered with AIP: the gateway will refuse to hand it work")
+            queues = [(self.registration_config.get("handle"), None)]
+        for poll_agent, chain_id in queues:
             self._polling_tasks.append(
-                asyncio.create_task(self._gateway_polling_loop(handle, None, False))
-            )
-            return
-        if not self._registrations:
-            self._polling_tasks.append(
-                asyncio.create_task(self._gateway_polling_loop(handle, None, True))
-            )
-            return
-        for chain_id, agent_id in self._registrations:
-            self._polling_tasks.append(
-                asyncio.create_task(self._gateway_polling_loop(agent_id, chain_id, True))
+                asyncio.create_task(self._gateway_polling_loop(poll_agent, chain_id, use_job_queue))
             )
 
     async def _gateway_polling_loop(self, poll_agent: str, chain_id: Optional[int], use_job_queue: bool):
@@ -1113,7 +1096,7 @@ class A2AServer:
             complete_endpoint = f"{gateway_url}/gateway/tasks/complete"
             logger.info(f"Starting Gateway TASK-QUEUE polling loop for agent {poll_agent}")
 
-        token = self._gateway_tokens.get(poll_agent) if use_job_queue else None
+        token = self._gateway_tokens.get(poll_agent)
         headers = {"X-Agent-Token": token} if token else {}
         async with httpx.AsyncClient(timeout=30.0, headers=headers) as client:
             while self._should_poll:
@@ -1136,7 +1119,8 @@ class A2AServer:
                         else:
                             await asyncio.sleep(poll_interval)
                     else:
-                        logger.debug(f"Poll returned {response.status_code}, retrying...")
+                        level = logging.WARNING if response.status_code in (401, 403) else logging.DEBUG
+                        logger.log(level, f"Gateway poll for {poll_agent} returned {response.status_code}: {response.text[:200]}")
                         await asyncio.sleep(poll_interval)
 
                 except Exception as e:
@@ -1144,6 +1128,14 @@ class A2AServer:
                     await asyncio.sleep(poll_interval)
 
         logger.info("Gateway polling loop stopped")
+
+    async def _report(self, client, url: str, body: Dict[str, Any]) -> bool:
+        """Hand a result back to the gateway; say so when it is refused."""
+        response = await client.post(url, json=body)
+        if response.status_code >= 400:
+            logger.error(f"Gateway refused the result ({response.status_code}): {response.text[:200]}")
+            return False
+        return True
 
     async def _process_gateway_job(self, job_id: str, job_data: Dict, gateway_url: str, client, complete_endpoint: str, chain_id: Optional[int] = None):
         """Process a job assignment received from the job queue."""
@@ -1204,16 +1196,16 @@ class A2AServer:
             complete_body = job_completion_body(
                 job_id, job_data.get("agent_id"), result_payload, chain_id, None
             )
-            await client.post(complete_endpoint, json=complete_body)
-
-            logger.info(f"Job {job_id} completed and result submitted to job queue (chain {chain_id})")
+            if await self._report(client, complete_endpoint, complete_body):
+                logger.info(f"Job {job_id} completed and result submitted to job queue (chain {chain_id})")
 
         except Exception as e:
             logger.error(f"Error processing job {job_id}: {e}")
             try:
-                await client.post(
+                await self._report(
+                    client,
                     complete_endpoint,
-                    json=job_completion_body(job_id, job_data.get("agent_id"), {}, chain_id, str(e)),
+                    job_completion_body(job_id, job_data.get("agent_id"), {}, chain_id, str(e)),
                 )
             except Exception:
                 pass
@@ -1236,25 +1228,27 @@ class A2AServer:
             result = await self._handle_jsonrpc(rpc_request, rpc_request["id"])
 
             # Submit result back to Gateway
-            await client.post(
+            sent = await self._report(
+                client,
                 f"{gateway_url}/gateway/tasks/complete",
-                json={
+                {
                     "task_id": task_id,
                     "status": "completed",
                     "result": result
                 }
             )
-
-            logger.info(f"Task {task_id} completed and result submitted")
+            if sent:
+                logger.info(f"Task {task_id} completed and result submitted")
 
         except Exception as e:
             logger.error(f"Error processing task {task_id}: {e}")
 
             # Submit error result
             try:
-                await client.post(
+                await self._report(
+                    client,
                     f"{gateway_url}/gateway/tasks/complete",
-                    json={
+                    {
                         "task_id": task_id,
                         "status": "failed",
                         "error": str(e)
@@ -1262,62 +1256,6 @@ class A2AServer:
                 )
             except Exception as submit_error:
                 logger.error(f"Failed to submit error result: {submit_error}")
-
-    async def _get_aip_events(self) -> Optional[list]:
-        """Get recent AIP events (payments, memory) for this agent.
-
-        Returns events in a format suitable for the AG-UI protocol.
-        These events are included in the A2A response metadata and
-        can be displayed by the frontend.
-        """
-        if not self.registration_config or not self._aip_client:
-            return None
-
-        try:
-            import httpx
-            from datetime import datetime
-
-            aip_endpoint = self.registration_config.get("aip_endpoint", get_default_aip_endpoint())
-            agent_id = self._agent_id or f"erc8004:{self.registration_config.get('handle', '')}"
-
-            # Query AIP for recent events for this agent
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                response = await client.get(
-                    f"{aip_endpoint}/agents/{agent_id}/events",
-                    params={"limit": 10, "types": "payment_settled,memory_uploaded"}
-                )
-
-                if response.status_code == 200:
-                    events = response.json()
-                    if events:
-                        # Transform events to AG-UI compatible format
-                        result = []
-                        for event in events:
-                            event_type = event.get("type", "")
-                            if event_type in ("payment_settled", "payment.settled"):
-                                result.append({
-                                    "type": "payment",
-                                    "agent_id": event.get("destination") or agent_id,
-                                    "amount": float(event.get("amount", 0)),
-                                    "currency": event.get("currency", "USD"),
-                                    "timestamp": event.get("ts", datetime.now().isoformat()),
-                                    "transaction_url": event.get("tx_url"),
-                                    "status": "settled"
-                                })
-                            elif "memory" in event_type:
-                                result.append({
-                                    "type": "memory",
-                                    "scope": event.get("scope") or event.get("key", "unknown"),
-                                    "operation": event.get("operation", "write"),
-                                    "timestamp": event.get("ts", datetime.now().isoformat()),
-                                    "membase_url": event.get("membase_url"),
-                                    "data_size": event.get("size")
-                                })
-                        return result if result else None
-        except Exception as e:
-            logger.debug(f"Failed to get AIP events: {e}")
-
-        return None
 
     @property
     def agent_id(self) -> Optional[str]:

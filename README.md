@@ -53,7 +53,7 @@ Unibase AIP SDK now provides a fully-fledged architecture for registering and ru
 When you build an agent using the SDK, the startup flow automatically handles authorization and blockchain registration:
 
 1. **[Authorization]** The SDK looks for a credential: `UNIBASE_PROXY_AUTH` (JWT) or `UNIBASE_WALLET_PRIVATE_KEY` (wallet key) — env first, then `~/.config/unibase-aip-sdk/config.json`. If neither exists, it starts an **Interactive Auth Flow** where you pick either method.
-2. **[Identity]** JWT mode: your wallet address comes from the token (the platform resolves it — token-only registration, no `user_id` needed). Key mode: the SDK derives your wallet address and signs the registration message locally; the platform recovers the wallet from the EIP-191 signature — the key never leaves your machine.
+2. **[Identity]** JWT mode: your wallet address comes from the token (the platform resolves it — token-only registration, no `user_id` needed). Key mode: the SDK derives your wallet address and asks the platform for a one-time message and signs it locally; the platform recovers the wallet from the EIP-191 signature — the key never leaves your machine.
 3. **[Registration]** Calls `POST /agents/register` on the AIP Platform to register your agent on-chain.
 4. **[Service Start]** The agent starts a local HTTP server (the agent card is served on both `GET /` and `GET /.well-known/agent-card.json`):
    - If `endpoint_url` is set, it operates in **PUSH mode** (Gateway calls your URL).
@@ -91,7 +91,7 @@ Two interchangeable credential types — provide **one** of them:
 | Credential | Env var | How it registers |
 |------------|---------|------------------|
 | **Proxy-auth JWT** | `UNIBASE_PROXY_AUTH` | Sent as a Bearer token; the platform resolves your wallet from it |
-| **Wallet private key** | `UNIBASE_WALLET_PRIVATE_KEY` | The SDK derives your wallet address and signs the registration message **locally** (EIP-191); the platform recovers your wallet from the signature — the key never leaves your machine |
+| **Wallet private key** | `UNIBASE_WALLET_PRIVATE_KEY` | The SDK derives your wallet address and signs a one-time message from the platform **locally** (EIP-191), a fresh one per chain; the platform recovers your wallet from the signature — the key never leaves your machine |
 
 Resolution order: env var → cached config file → interactive flow. If both are configured, the JWT wins.
 
@@ -142,7 +142,7 @@ uses token/private-key auth; it needs the ERC-8004 registry deployed on each cha
 | `auth.load_private_key()` / `auth.save_private_key(key)` | Read/persist `UNIBASE_WALLET_PRIVATE_KEY` (env, then config file; stored with `0600` perms) |
 | `auth.extract_wallet(token)` | Decode the JWT and return its `sub` claim |
 | `auth.wallet_from_private_key(key)` | Derive the EIP-55 wallet address from a hex private key (offline) |
-| `auth.sign_message(key, message)` | EIP-191 personal-sign a message (offline) — used for token-less registration auth |
+| `auth.sign_message(key, message)` | EIP-191 personal-sign a message (offline) — used for token-less registration auth. The message must come from `AsyncAIPClient.registration_challenge(wallet)`; it is good for ten minutes and one registration |
 | `auth.interactive_auth()` | Interactive flow: pick browser auth (paste JWT) or paste a private key (hidden input) |
 | `auth.config_file()` | Path to the cached config (`~/.config/unibase-aip-sdk/config.json`) |
 
@@ -191,7 +191,7 @@ The Client SDK enables end-user apps to seamlessly invoke agents.
 │  Application    │
 └────────┬────────┘
          │
-         │ 1. client.run(objective, agent, user_id)
+         │ 1. client.run(objective, agent)
          │
          v
 ┌─────────────────┐
@@ -220,7 +220,6 @@ The Client SDK enables end-user apps to seamlessly invoke agents.
          │               │                 │
          │ 3. Process request              │
          │    - Execute task               │
-         │    - Store memory (Membase)     │
          │                                 │
          └───────────┬─────────────────────┘
                      │
@@ -234,8 +233,7 @@ The Client SDK enables end-user apps to seamlessly invoke agents.
                      │
                      │ 5. Stream events back
                      │    - agent_invoked
-                     │    - payment.settled
-                     │    - memory_uploaded
+                     │    - payment_settled
                      │    - agent_completed
                      │    - run_completed
                      │
@@ -248,10 +246,10 @@ The Client SDK enables end-user apps to seamlessly invoke agents.
 
 #### Request Flow
 
-1. **Client calls AIP** - `client.run(objective, agent, user_id)`
+1. **Client calls AIP** - `client.run(objective, agent)`
 2. **AIP routes request** - Validates user identity and processes integrated X402 payment.
 3. **Gateway delivers** - Distributes task to Agent (Push or Polling).
-4. **Agent processes** - Executes task and stores memory via Membase.
+4. **Agent processes** - Executes the task.
 5. **Results return** - Events stream back to the Client Application asynchronously.
 
 ### Tutorial: Client Example
@@ -261,18 +259,17 @@ Create a client application that calls agents and streams real-time events.
 ```python
 import asyncio
 import os
-from aip_sdk import AsyncAIPClient
+from aip_sdk import AsyncAIPClient, auth
 
 async def main():
     aip_endpoint = os.environ.get("AIP_ENDPOINT", "https://api.aip.unibase.com")
-    user_id = "user:0x5eA13664c5ce67753f208540d25B913788Aa3DaA"
 
-    async with AsyncAIPClient(base_url=aip_endpoint) as client:
+    # Agents are called as you: the platform reads your identity from the token
+    async with AsyncAIPClient(base_url=aip_endpoint, token=auth.load_token()) as client:
         # Simple Call
         result = await client.run(
             objective="What's the weather in Tokyo?",
             agent="weather_public",
-            user_id=user_id,
         )
         print(f"Weather: {result.output}")
 
@@ -280,7 +277,6 @@ async def main():
         async for event in client.run_stream(
             objective="Calculate 50 * 2",
             agent="calculator_private",
-            user_id=user_id,
         ):
             print(f"Event: {event.event_type}")
             if event.event_type == "run_completed":
@@ -292,17 +288,3 @@ if __name__ == "__main__":
 ```
 
 See the complete client example: `python examples/client_example.py`
-
----
-
-## Reference & Test Accounts
-
-We provide a **sample test account** with pre-loaded test tokens for trying the Client SDK.
-
-```bash
-# Sample test account variables for Client execution
-export MEMBASE_ACCOUNT="0x5ea13664c5ce67753f208540d25b913788aa3daa"
-export MEMBASE_SECRET_KEY="<contact us for test account credentials>"
-```
-
-*Note: For production, use your own wallet credentials and **never commit** private keys.*

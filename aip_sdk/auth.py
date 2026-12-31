@@ -6,8 +6,9 @@ Two interchangeable credential types — provide ONE of them:
   the interactive browser flow. Sent as a Bearer token; the platform
   resolves your wallet from it.
 - **Wallet private key** (``UNIBASE_WALLET_PRIVATE_KEY``): the SDK derives
-  your wallet address and signs the registration message locally (EIP-191);
-  the platform recovers your wallet from the signature. The key never
+  your wallet address and signs a one-time registration message issued by the
+  platform locally (EIP-191); the platform recovers your wallet from the
+  signature. The key never
   leaves your machine.
 
 Resolution order: env var -> cached config file -> interactive flow (which
@@ -38,6 +39,8 @@ __all__ = [
     "save_token",
     "load_private_key",
     "save_private_key",
+    "load_gateway_token",
+    "save_gateway_token",
     "extract_wallet",
     "wallet_from_private_key",
     "sign_message",
@@ -68,7 +71,9 @@ def _write_config(updates: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     data = _read_config()
     data.update({k: v for k, v in updates.items() if v})
-    path.write_text(json.dumps(data, indent=2))
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(data, indent=2))
     path.chmod(0o600)
 
 
@@ -111,6 +116,18 @@ def save_private_key(private_key: str) -> None:
     """
     _write_config({"UNIBASE_WALLET_PRIVATE_KEY": private_key})
     print(f"  saved wallet key to {config_file()} (never sent to the platform)")
+
+
+def load_gateway_token(gateway_url: str, handle: str) -> Optional[str]:
+    """The queue token the gateway issued for ``handle``, if this machine registered it."""
+    return (_read_config().get("GATEWAY_TOKENS") or {}).get(f"{gateway_url.rstrip('/')}|{handle}")
+
+
+def save_gateway_token(gateway_url: str, handle: str, token: str) -> None:
+    """Keep the queue token: re-registering ``handle`` after a restart needs it."""
+    tokens = _read_config().get("GATEWAY_TOKENS") or {}
+    tokens[f"{gateway_url.rstrip('/')}|{handle}"] = token
+    _write_config({"GATEWAY_TOKENS": tokens})
 
 
 def extract_wallet(token: str) -> Optional[str]:

@@ -232,6 +232,8 @@ def expose_as_a2a(
     gateway_url: str = None,
     handle: str = None,
     auto_register: bool = True,
+    # What register_agent() returned, if you registered the agent yourself
+    registrations: Optional[List[Dict[str, Any]]] = None,
     # Whether this agent should be callable via the gateway (Butler can discover it)
     # When True, adds "via_gateway": true to metadata so Butler can route calls through gateway
     via_gateway: bool = False,
@@ -266,6 +268,9 @@ def expose_as_a2a(
         aip_endpoint: AIP platform endpoint URL
         handle: Agent handle (auto-generated from name if not provided)
         auto_register: Whether to auto-register with AIP platform (POST /agents/register)
+        registrations: Results of AsyncAIPClient.register_agent, one per chain, when
+            you registered the agent yourself (auto_register=False). A polling
+            agent needs them: they carry its agent ID and its queue token.
         via_gateway: If True, adds "via_gateway": true to metadata so Butler can
             discover and route calls to this agent via the gateway job queue.
             Recommended for local/private agents that want to be hired via the marketplace.
@@ -282,7 +287,7 @@ def expose_as_a2a(
             "Calculator",
             my_handler,
             cost_model=CostModel(base_call_fee=0.05),  # $0.05 per call
-            user_id="user:0x123...",
+            privy_token=token,  # or set UNIBASE_WALLET_PRIVATE_KEY
         )
     """
     # Create default description
@@ -327,14 +332,13 @@ def expose_as_a2a(
     # Resolve account integration settings
     resolved_user_id = user_id or os.getenv("AIP_USER_ID")
     resolved_privy_token = privy_token or os.getenv("PRIVY_TOKEN")
-    resolved_signature = None
-    resolved_message = None
+    wallet_key = None
     if not resolved_privy_token:
         # Wallet-key mode: without a Bearer token the platform authenticates
-        # registration by recovering the wallet from an EIP-191 signature.
-        # Derive the owner address and sign the registration message locally
-        # from UNIBASE_WALLET_PRIVATE_KEY (env or cached config) — the key
-        # itself never leaves the machine.
+        # registration by a signature over a one-time message it issues. The
+        # server signs it locally at registration time with
+        # UNIBASE_WALLET_PRIVATE_KEY (env or cached config) — the key itself
+        # never leaves the machine.
         from aip_sdk import auth as _auth
 
         wallet_key = _auth.load_private_key()
@@ -343,15 +347,14 @@ def expose_as_a2a(
                 derived_wallet = _auth.wallet_from_private_key(wallet_key)
                 if not resolved_user_id:
                     resolved_user_id = derived_wallet
-                elif resolved_user_id.lower() != derived_wallet.lower():
+                elif resolved_user_id.lower().removeprefix("user:") != derived_wallet.lower():
                     logger.warning(
                         f"user_id {resolved_user_id} does not match the wallet "
                         f"derived from UNIBASE_WALLET_PRIVATE_KEY ({derived_wallet}); "
                         "the platform will reject the registration"
                     )
-                resolved_message = "Create an AIP agent"
-                resolved_signature = _auth.sign_message(wallet_key, resolved_message)
             except Exception as e:
+                wallet_key = None
                 logger.warning(f"Ignoring invalid UNIBASE_WALLET_PRIVATE_KEY: {e}")
     resolved_aip_endpoint = aip_endpoint or get_default_aip_endpoint()
 
@@ -372,8 +375,7 @@ def expose_as_a2a(
         registration_config = {
             "user_id": resolved_user_id,
             "privy_token": resolved_privy_token,
-            "signature": resolved_signature,
-            "message": resolved_message,
+            "wallet_key": wallet_key,
             "aip_endpoint": resolved_aip_endpoint,
             "gateway_url": gateway_url,
             "handle": handle,
@@ -389,6 +391,7 @@ def expose_as_a2a(
             "job_offerings": job_offerings or [],
             "job_resources": job_resources or [],
             "via_gateway": via_gateway,
+            "registrations": registrations or [],
         }
 
     # Create and return server
