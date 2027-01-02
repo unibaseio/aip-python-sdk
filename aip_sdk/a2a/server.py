@@ -5,7 +5,6 @@ from typing import Optional, Callable, AsyncIterator, Dict, Any, List
 from contextlib import asynccontextmanager
 import json
 import asyncio
-import logging
 import uuid
 from datetime import datetime
 
@@ -1119,8 +1118,8 @@ class A2AServer:
                         else:
                             await asyncio.sleep(poll_interval)
                     else:
-                        level = logging.WARNING if response.status_code in (401, 403) else logging.DEBUG
-                        logger.log(level, f"Gateway poll for {poll_agent} returned {response.status_code}: {response.text[:200]}")
+                        log = logger.warning if response.status_code in (401, 403) else logger.debug
+                        log(f"Gateway poll for {poll_agent} returned {response.status_code}: {response.text[:200]}")
                         await asyncio.sleep(poll_interval)
 
                 except Exception as e:
