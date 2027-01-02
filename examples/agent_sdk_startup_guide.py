@@ -198,20 +198,6 @@ def save_auth_token(token: str, agent_id: str | None = None, agent_wallet: str |
     print(f"  ✓ Saved auth token to {CONFIG_FILE}")
 
 
-def load_agent_identity() -> tuple[str | None, str | None]:
-    """Load persisted agent_id and agent_wallet from config.json.
-
-    Returns:
-        (agent_id, agent_wallet) - either or both may be None if not saved.
-    """
-    try:
-        with open(CONFIG_FILE) as f:
-            cfg = json.load(f)
-        return cfg.get("AGENT_ID"), cfg.get("AGENT_WALLET")
-    except (json.JSONDecodeError, IOError):
-        return None, None
-
-
 def extract_wallet_from_token(token: str) -> str | None:
     """
     Decode JWT payload to extract wallet address from 'sub' claim.
@@ -599,15 +585,13 @@ async def register_agent(
     description: str,
     endpoint_url: str | None,
     port: int,
-    existing_agent_id: str | None = None,
-) -> str:
+) -> dict:
     """
     Register agent via POST /agents/register (Bearer auth).
 
-    Pass existing_agent_id to reuse an existing registration (avoids creating
-    a new ERC-8004 token on agent restart).
+    Registering the same handle again updates the agent, it does not mint a new one.
 
-    Returns agent_id on success.
+    Returns the registration: agent_id, and the gateway_token polling needs.
     """
     print(f"\n{'='*70}")
     print("Step 2: Agent Registration")
@@ -615,8 +599,6 @@ async def register_agent(
     print(f"  Endpoint: https://api.aip.unibase.com/agents/register")
     print(f"  Wallet:   {wallet}")
     print(f"  Handle:   {handle}")
-    if existing_agent_id:
-        print(f"  Existing ID: {existing_agent_id} (will reuse)")
 
     async with AsyncAIPClient(base_url="https://api.aip.unibase.com") as client:
         is_healthy = await client.health_check()
@@ -643,8 +625,6 @@ async def register_agent(
             },
             job_offerings=BINANCE_JOB_OFFERINGS,
             job_resources=BINANCE_JOB_RESOURCES,
-            # Pass existing_agent_id so server returns the same token on restart
-            agent_id=existing_agent_id,
         )
 
         result = await client.register_agent(
@@ -662,7 +642,7 @@ async def register_agent(
 
         # Persist identity so subsequent starts reuse the same token
         save_auth_token(auth_token, agent_id=agent_id, agent_wallet=agent_wallet)
-        return agent_id
+        return result
 
 
 def build_server(
@@ -675,6 +655,7 @@ def build_server(
     port: int,
     polling: bool = False,
     via_gateway: bool = False,
+    registration: dict | None = None,
 ):
     """
     Build and return A2AServer via expose_as_a2a.
@@ -714,6 +695,7 @@ def build_server(
         gateway_url=_get_gateway_url(),
         handle=handle,
         auto_register=False,
+        registrations=[registration] if registration else None,
         endpoint_url=endpoint_url,
         via_gateway=via_gateway,
         cost_model=CostModel(base_call_fee=0.0),
@@ -839,15 +821,11 @@ def example_manual_register():
     description = "Real-time cryptocurrency price queries via Binance public API"
     endpoint_url = public_url
 
-    # Load persisted agent identity (reuses existing token on restart)
-    existing_agent_id, existing_agent_wallet = load_agent_identity()
-
     # Resolve once: the port we register must be the port we then bind.
     resolved_port = find_available_port(8201)
 
     # Manual registration (step-by-step)
-    # Pass existing_agent_id so server returns the same token instead of creating a new one
-    asyncio.run(
+    registration = asyncio.run(
         register_agent(
             wallet=wallet,
             auth_token=auth_token,
@@ -856,7 +834,6 @@ def example_manual_register():
             description=description,
             endpoint_url=endpoint_url,
             port=resolved_port,
-            existing_agent_id=existing_agent_id,
         )
     )
 
@@ -868,6 +845,7 @@ def example_manual_register():
         description=description,
         endpoint_url=endpoint_url,
         port=resolved_port,
+        registration=registration,
         polling=False,
     )
     server.run_sync()
@@ -967,7 +945,7 @@ def example_polling_manual():
     # Resolve once: the port we register must be the port we then bind.
     resolved_port = find_available_port(8203)
 
-    asyncio.run(
+    registration = asyncio.run(
         register_agent(
             wallet=wallet,
             auth_token=auth_token,
@@ -987,6 +965,7 @@ def example_polling_manual():
         description=description,
         endpoint_url=None,
         port=resolved_port,
+        registration=registration,
         polling=True,
         via_gateway=True,
     )
@@ -999,10 +978,7 @@ def example_polling_manual():
 
 def _load_env() -> tuple:
     """Load standard env vars, return (wallet, auth_token, public_url)"""
-    wallet = os.environ.get(
-        "MEMBASE_ACCOUNT",
-        "0x5ea13664c5ce67753f208540d25b913788aa3daa"
-    )
+    wallet = ""  # comes from the token
     auth_token = os.environ.get("UNIBASE_PROXY_AUTH", "")
     public_url = os.environ.get(
         "AGENT_PUBLIC_URL",

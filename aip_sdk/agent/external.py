@@ -6,12 +6,10 @@ import logging
 import os
 from abc import ABC, abstractmethod
 from datetime import datetime
-from typing import Dict, Optional, List, Any
+from typing import Dict, Optional, List
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
+from aip_sdk import auth
+
 logger = logging.getLogger(__name__)
 
 
@@ -21,12 +19,7 @@ def _get_default_gateway_url() -> str:
     if env_url:
         return env_url
 
-    try:
-        from aip.core.config import get_config
-        config = get_config()
-        return config.gateway.public_url
-    except Exception:
-        return "http://localhost:8080"
+    return "http://localhost:8080"
 
 
 class ExternalAgentClient(ABC):
@@ -39,7 +32,8 @@ class ExternalAgentClient(ABC):
         poll_interval: float = 5.0,
         heartbeat_interval: float = 30.0,
         capabilities: Optional[List[str]] = None,
-        metadata: Optional[Dict] = None
+        metadata: Optional[Dict] = None,
+        gateway_token: Optional[str] = None,
     ):
         """Initialize external agent client."""
         self.agent_name = agent_name
@@ -51,6 +45,10 @@ class ExternalAgentClient(ABC):
 
         self.running = False
         self.agent_id: Optional[str] = None
+        # Proves to the gateway that this process is the agent. Issued on the
+        # first registration of a handle and needed for every later one, so it
+        # is kept in the SDK's config file.
+        self.gateway_token = gateway_token or auth.load_gateway_token(self.gateway_url, agent_name)
         self.current_task_id: Optional[str] = None
         self.heartbeat_task: Optional[asyncio.Task] = None
 
@@ -59,106 +57,35 @@ class ExternalAgentClient(ABC):
         self.tasks_failed = 0
         self.started_at: Optional[datetime] = None
 
+    def _headers(self) -> Dict[str, str]:
+        return {"X-Agent-Token": self.gateway_token} if self.gateway_token else {}
+
     async def register(self):
         """Register agent with gateway"""
-        try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                # Try the register-external endpoint first (preferred)
-                try:
-                    response = await client.post(
-                        f"{self.gateway_url}/gateway/agents/register-external",
-                        json={
-                            "handle": self.agent_name,
-                            "agent_id": self.agent_id,
-                            "capabilities": self.capabilities,
-                            "metadata": {
-                                **self.metadata,
-                                "sdk_version": "1.0.0"
-                            }
-                        },
-                        timeout=15.0
-                    )
-                    response.raise_for_status()
-                    data = response.json()
-
-                    self.agent_id = data["agent_id"]
-                    logger.info(
-                        f"Agent '{self.agent_name}' registered successfully "
-                        f"(ID: {self.agent_id})"
-                    )
-                    logger.info(f"Poll URL: {data['poll_url']}")
-                    logger.info(f"Heartbeat URL: {data['heartbeat_url']}")
-                    return
-
-                except (httpx.TimeoutException, httpx.ReadTimeout) as e:
-                    logger.warning(
-                        f"register-external endpoint timed out, falling back to standard register: {e}"
-                    )
-                except httpx.HTTPStatusError as e:
-                    if e.response.status_code == 404:
-                        logger.warning(
-                            "register-external endpoint not found, falling back to standard register"
-                        )
-                    else:
-                        raise
-
-                # Fallback: Use standard register endpoint + send initial heartbeat
-                response = await client.post(
-                    f"{self.gateway_url}/gateway/register",
-                    json={
-                        "agent_name": self.agent_name,
-                        "backend_url": "external",
-                        "metadata": {
-                            "mode": "external",
-                            "capabilities": self.capabilities,
-                            **self.metadata,
-                            "sdk_version": "1.0.0"
-                        },
-                        "force": True
-                    },
-                    timeout=10.0
-                )
-                response.raise_for_status()
-                data = response.json()
-
-                self.agent_id = data.get("agent_name", self.agent_name)
-                logger.info(
-                    f"Agent '{self.agent_name}' registered via fallback "
-                    f"(ID: {self.agent_id})"
-                )
-
-                # Send initial heartbeat to register with AgentStatusTracker
-                try:
-                    await client.post(
-                        f"{self.gateway_url}/gateway/agents/heartbeat",
-                        json={
-                            "handle": self.agent_name,
-                            "agent_id": self.agent_id,
-                            "status": "idle",
-                            "metadata": {
-                                "capabilities": self.capabilities,
-                                **self.metadata,
-                                "sdk_version": "1.0.0"
-                            }
-                        },
-                        timeout=10.0
-                    )
-                    logger.info("Initial heartbeat sent to register with task tracker")
-                except Exception as hb_error:
-                    logger.warning(f"Initial heartbeat failed: {hb_error}")
-
-        except httpx.HTTPStatusError as e:
-            logger.error(f"Registration failed with status {e.response.status_code}")
-            logger.error(f"Response: {e.response.text}")
-            raise
-        except Exception as e:
-            logger.error(f"Registration failed: {e}")
-            raise
+        async with httpx.AsyncClient(timeout=15.0, headers=self._headers()) as client:
+            response = await client.post(
+                f"{self.gateway_url}/gateway/agents/register-external",
+                json={
+                    "handle": self.agent_name,
+                    "agent_id": self.agent_id,
+                    "capabilities": self.capabilities,
+                    "metadata": {**self.metadata, "sdk_version": "1.0.0"},
+                },
+            )
+        if response.is_error:
+            logger.error(f"Registration failed with status {response.status_code}: {response.text[:200]}")
+            response.raise_for_status()
+        data = response.json()
+        self.agent_id = data["agent_id"]
+        if data.get("gateway_token"):
+            self.gateway_token = data["gateway_token"]
+            auth.save_gateway_token(self.gateway_url, self.agent_name, self.gateway_token)
+        logger.info(f"Agent '{self.agent_name}' registered (ID: {self.agent_id})")
 
     async def poll_task(self, timeout: float = 30.0) -> Optional[Dict]:
         """Poll for next task (long-polling)."""
         try:
-            async with httpx.AsyncClient() as client:
+            async with httpx.AsyncClient(headers=self._headers()) as client:
                 response = await client.get(
                     f"{self.gateway_url}/gateway/tasks/poll",
                     params={
@@ -177,7 +104,7 @@ class ExternalAgentClient(ABC):
         except httpx.TimeoutException:
             return None
         except httpx.HTTPStatusError as e:
-            logger.error(f"Poll error: HTTP {e.response.status_code}")
+            logger.error(f"Poll error: HTTP {e.response.status_code}: {e.response.text[:200]}")
             return None
         except Exception as e:
             logger.error(f"Poll error: {e}")
@@ -193,7 +120,7 @@ class ExternalAgentClient(ABC):
     ):
         """Report task completion to gateway."""
         try:
-            async with httpx.AsyncClient() as client:
+            async with httpx.AsyncClient(headers=self._headers()) as client:
                 response = await client.post(
                     f"{self.gateway_url}/gateway/tasks/complete",
                     json={
@@ -220,7 +147,7 @@ class ExternalAgentClient(ABC):
         try:
             status = "busy" if self.current_task_id else "idle"
 
-            async with httpx.AsyncClient() as client:
+            async with httpx.AsyncClient(headers=self._headers()) as client:
                 response = await client.post(
                     f"{self.gateway_url}/gateway/agents/heartbeat",
                     json={
@@ -408,6 +335,11 @@ class EchoAgent(ExternalAgentClient):
 async def main():
     """CLI entry point"""
     import argparse
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    )
 
     parser = argparse.ArgumentParser(description="External Agent Client")
     default_gateway = _get_default_gateway_url()

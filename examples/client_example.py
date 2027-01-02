@@ -9,26 +9,17 @@ Features:
 - Call agents by handle through AIP platform
 - Stream real-time events
 - Automatic X402 payment handling
-- Automatic Membase conversation memory
 
 Environment Variables:
 - AIP_ENDPOINT=https://api.aip.unibase.com
-- MEMBASE_ACCOUNT=0x5ea13664c5ce67753f208540d25b913788aa3daa (test account)
-- MEMBASE_SECRET_KEY=<contact us for test account credentials>
+- UNIBASE_PROXY_AUTH=<your token>  (or sign in once with aip_sdk.auth.interactive_auth)
 """
 
 import asyncio
 import os
-import sys
-from pathlib import Path
 from datetime import datetime
 
-# Add project root to Python path
-project_root = Path(__file__).parent.parent.parent.parent
-sys.path.insert(0, str(project_root))
-sys.path.insert(0, str(project_root / "packages" / "unibase-aip-sdk"))
-
-from aip_sdk import AsyncAIPClient
+from aip_sdk import AsyncAIPClient, auth
 
 
 # ============================================================================
@@ -42,17 +33,14 @@ async def call_weather_agent():
     print("="*70)
 
     aip_endpoint = os.environ.get("AIP_ENDPOINT", "https://api.aip.unibase.com")
-    user_wallet = os.environ.get("MEMBASE_ACCOUNT", "0x5ea13664c5ce67753f208540d25b913788aa3daa")
-    user_id = f"user:0x5eA13664c5ce67753f208540d25B913788Aa3DaA"
 
-    async with AsyncAIPClient(base_url=aip_endpoint) as client:
+    async with AsyncAIPClient(base_url=aip_endpoint, token=auth.load_token()) as client:
         print(f"\nCalling weather_public agent...")
         print(f"Query: What's the weather in Tokyo?")
 
         result = await client.run(
             objective="What's the weather in Tokyo?",
             agent="weather_public",
-            user_id=user_id,
             timeout=30.0,
         )
 
@@ -73,16 +61,14 @@ async def call_calculator_agent():
     print("="*70)
 
     aip_endpoint = os.environ.get("AIP_ENDPOINT", "https://api.aip.unibase.com")
-    user_id = f"user:0x5eA13664c5ce67753f208540d25B913788Aa3DaA"
 
-    async with AsyncAIPClient(base_url=aip_endpoint) as client:
+    async with AsyncAIPClient(base_url=aip_endpoint, token=auth.load_token()) as client:
         print(f"\nCalling calculator_private agent...")
         print(f"Query: Calculate 25 * 4 + 10")
 
         result = await client.run(
             objective="Calculate 25 * 4 + 10",
             agent="calculator_private",
-            user_id=user_id,
             timeout=30.0,
         )
 
@@ -103,16 +89,14 @@ async def stream_agent_events():
     print("="*70)
 
     aip_endpoint = os.environ.get("AIP_ENDPOINT", "https://api.aip.unibase.com")
-    user_id = f"user:0x5eA13664c5ce67753f208540d25B913788Aa3DaA"
 
-    async with AsyncAIPClient(base_url=aip_endpoint) as client:
+    async with AsyncAIPClient(base_url=aip_endpoint, token=auth.load_token()) as client:
         print(f"\nStreaming events...")
         print(f"Query: Calculate 50 * 2\n")
 
         async for event in client.run_stream(
             objective="Calculate 50 * 2",
             agent="calculator_private",
-            user_id=user_id,
         ):
             timestamp = datetime.now().strftime("%H:%M:%S")
             event_type = event.event_type
@@ -123,13 +107,9 @@ async def stream_agent_events():
             if event_type == "agent_invoked":
                 print(f"  → Agent started: {event.payload.get('agent')}")
 
-            elif event_type == "payment.settled":
+            elif event_type == "payment_settled":
                 amount = event.payload.get('amount')
                 print(f"  → Payment: ${amount} USD")
-
-            elif event_type == "memory_uploaded":
-                operation = event.payload.get('operation')
-                print(f"  → Memory: {operation}")
 
             elif event_type == "agent_completed":
                 print(f"  → Agent completed")
@@ -152,16 +132,14 @@ async def auto_route_request():
     print("="*70)
 
     aip_endpoint = os.environ.get("AIP_ENDPOINT", "https://api.aip.unibase.com")
-    user_id = f"user:0x5eA13664c5ce67753f208540d25B913788Aa3DaA"
 
-    async with AsyncAIPClient(base_url=aip_endpoint) as client:
+    async with AsyncAIPClient(base_url=aip_endpoint, token=auth.load_token()) as client:
         # Test 1: Math query (should route to calculator)
         print(f"\nTest 1: Math Query")
         print(f"Query: What is 144 divided by 12?")
 
         result = await client.run(
             objective="What is 144 divided by 12?",
-            user_id=user_id,
             timeout=30.0,
         )
 
@@ -173,7 +151,6 @@ async def auto_route_request():
 
         result = await client.run(
             objective="How's the weather in Paris?",
-            user_id=user_id,
             timeout=30.0,
         )
 
@@ -195,9 +172,13 @@ async def main():
     print("  • Real-time event streaming")
     print("  • Auto-routing to best agent")
 
+    if not auth.load_token():
+        print("\n✗ Agents are called as you: set UNIBASE_PROXY_AUTH first")
+        return
+
     # Check platform health
     aip_endpoint = os.environ.get("AIP_ENDPOINT", "https://api.aip.unibase.com")
-    async with AsyncAIPClient(base_url=aip_endpoint) as client:
+    async with AsyncAIPClient(base_url=aip_endpoint, token=auth.load_token()) as client:
         is_healthy = await client.health_check()
         if not is_healthy:
             print("\n✗ ERROR: AIP platform is not available")
@@ -230,7 +211,6 @@ async def main():
         print("  ✓ Auto-routing (AIP selects best agent)")
         print("  ✓ Real-time event streaming")
         print("  ✓ Payment handling (X402 - automatic)")
-        print("  ✓ Conversation memory (Membase - automatic)")
 
     except KeyboardInterrupt:
         print("\n\nInterrupted by user")

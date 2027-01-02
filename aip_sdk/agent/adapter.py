@@ -294,52 +294,11 @@ class A2AAgentAdapter:
             """Receive a message (not implemented for A2A adapter)."""
             return None
 
-        def memory_read(scope: str) -> Dict[str, Any]:
-            """Read from memory (stub implementation)."""
-            logger.debug(f"Memory read from scope: {scope}")
-            return {}
-
-        def memory_write(
-            scope: str,
-            data: Dict[str, Any],
-            description: str = "",
-        ) -> None:
-            """Write to memory (stub implementation)."""
-            logger.debug(f"Memory write to scope: {scope}")
-
-        async def submit_commerce_work(
-            job_id: str,
-            deliverable_data: Any,
-            description: str = "",
-            chain_id: Optional[int] = None,
-        ) -> bool:
-            """Submit project work to the commerce layer."""
-            from aip_sdk.platform.client import AsyncAIPClient
-            from aip_sdk.commerce.client import JobClient
-
-            # Use provider ID from the agent
-            provider_id = getattr(self._agent, "agent_id", "unknown")
-            
-            logger.info(f"Agent {provider_id} submitting work for job {job_id}")
-            
-            async with AsyncAIPClient() as aip_client:
-                job_client = JobClient(aip_client)
-                return await job_client.submit(
-                    job_id=job_id,
-                    provider_id=provider_id,
-                    deliverable_data=deliverable_data,
-                    description=description,
-                    chain_id=chain_id
-                )
-
         return AgentContext(
             invoke_agent=invoke_agent,
             emit_event=emit_event,
             send_message=send_message,
             receive_message=receive_message,
-            memory_read=memory_read,
-            memory_write=memory_write,
-            submit_commerce_work=submit_commerce_work,
         )
 
     async def handle_task(

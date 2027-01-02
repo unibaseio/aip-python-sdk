@@ -1,7 +1,7 @@
-"""The gateway token from POST /agents/register must ride on job-queue polls.
+"""The gateway token from POST /agents/register must ride on every poll.
 
-Once an agent has used its token the gateway refuses token-less poll/complete
-for that queue, which is what stops other people from taking its jobs.
+The gateway refuses token-less poll/complete, which is what stops other people
+from taking an agent's work.
 """
 import asyncio
 
@@ -38,5 +38,5 @@ def test_job_poll_sends_the_agent_token(monkeypatch):
     assert _run_one_poll(monkeypatch, _server(), use_job_queue=True) == "tok"
 
 
-def test_task_queue_poll_does_not(monkeypatch):
-    assert _run_one_poll(monkeypatch, _server(), use_job_queue=False) is None
+def test_task_queue_poll_sends_it_too(monkeypatch):
+    assert _run_one_poll(monkeypatch, _server(), use_job_queue=False) == "tok"

@@ -3,18 +3,15 @@
 from abc import ABC, abstractmethod
 from typing import (
     TYPE_CHECKING,
-    Any,
     AsyncGenerator,
     Callable,
     Optional,
-    Union,
 )
 
 from a2a.types import Task, Message
 from aip_sdk.types import AgentCard
 
 from aip_sdk.agent.context import AIPContext
-from aip_sdk.exceptions import AgentNotFoundError
 
 if TYPE_CHECKING:
     from aip_sdk.a2a import StreamResponse
@@ -37,24 +34,13 @@ class A2AClientInterface(ABC):
         task_id: Optional[str] = None,
         context_id: Optional[str] = None,
         aip_context: Optional[AIPContext] = None,
-        stream: bool = False,
-    ) -> Union[Task, AsyncGenerator["StreamResponse", None]]:
+    ) -> Task:
         """Send a task to an agent."""
         ...
 
     @abstractmethod
     async def get_agent_card(self, agent_id: str) -> Optional[AgentCard]:
         """Get the agent card (capabilities) for an agent."""
-        ...
-
-    @abstractmethod
-    async def cancel_task(self, agent_id: str, task_id: str) -> bool:
-        """Request cancellation of a task."""
-        ...
-
-    @abstractmethod
-    async def get_task(self, agent_id: str, task_id: str) -> Optional[Task]:
-        """Get current state of a task."""
         ...
 
     async def close(self) -> None:

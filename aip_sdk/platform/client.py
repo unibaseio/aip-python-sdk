@@ -15,20 +15,19 @@ from typing import (
     Union,
 )
 
+from urllib.parse import quote
+
 import httpx
 
 from aip_sdk.types import (
     AgentConfig,
-    AgentGroupConfig,
     AgentInfo,
     EventData,
     RunResult,
     PaginatedResponse,
-    UserInfo,
     PriceInfo,
 )
 from aip_sdk.exceptions import (
-    AIPError,
     ConnectionError,
     ExecutionError,
     RegistrationError,
@@ -44,6 +43,15 @@ def _get_default_base_url() -> str:
     if url:
         return url.rstrip("/")
     return "http://localhost:8001"
+
+
+def _error_text(response: httpx.Response) -> str:
+    """HTTP status plus the reason the platform gave, if any."""
+    try:
+        detail = response.json().get("detail")
+    except Exception:
+        detail = None
+    return f"HTTP {response.status_code}: {detail or response.text[:200]}"
 
 
 @dataclass
@@ -74,8 +82,16 @@ class AsyncAIPClient:
         stream_timeout: float = 300.0,
         headers: Optional[Dict[str, str]] = None,
         config: Optional[ClientConfig] = None,
+        token: Optional[str] = None,
     ):
-        """Initialize the async AIP client."""
+        """Initialize the async AIP client.
+
+        ``token`` is your Unibase proxy-auth JWT (see ``aip_sdk.auth``). Calling
+        agents and reading your runs needs it; the platform takes your identity
+        from it.
+        """
+        if token:
+            headers = {**(headers or {}), "Authorization": f"Bearer {token}"}
         if config:
             self.config = config
         else:
@@ -175,6 +191,7 @@ class AsyncAIPClient:
         *,
         user_id: str = None,
         privy_token: str = None,
+        wallet_key: str = None,
         signature: str = None,
         message: str = None,
     ) -> Dict[str, Any]:
@@ -182,15 +199,20 @@ class AsyncAIPClient:
 
         Uses POST /agents/register. Two auth methods:
         - Bearer token: Authorization: Bearer {privy_token}
-        - Wallet signature: signature + message in the body; the platform
-          recovers the wallet address from the EIP-191 signature
+        - Wallet key: the platform issues a one-time message, it is signed
+          locally with ``wallet_key`` (EIP-191) and the platform recovers the
+          wallet from the signature. The key never leaves this machine.
+          If the key lives elsewhere (a browser wallet, a KMS), get the message
+          from ``registration_challenge``, sign it there and pass
+          ``signature`` + ``message``. Each message registers one agent once.
 
         Args:
             agent: Agent configuration (AgentConfig or dict)
             user_id: User wallet address (for on-chain ERC-8004 registration)
             privy_token: Privy Bearer token for authentication
+            wallet_key: Wallet private key, used only to sign locally
             signature: EIP-191 signature over `message` (token-less auth)
-            message: The signed message text
+            message: The text from `registration_challenge`
         """
         if isinstance(agent, AgentConfig):
             reg_data = agent.to_registration_dict()
@@ -204,6 +226,11 @@ class AsyncAIPClient:
         # owner, causing a 401 "Authenticated user does not match" error.
         if user_id and not privy_token:
             reg_data["user_id"] = user_id
+        if wallet_key and not privy_token and not signature:
+            from aip_sdk import auth
+
+            message = await self.registration_challenge(auth.wallet_from_private_key(wallet_key))
+            signature = auth.sign_message(wallet_key, message)
         # Token-less auth: the platform recovers the wallet from the signature.
         if signature and not privy_token:
             reg_data["signature"] = signature
@@ -225,50 +252,17 @@ class AsyncAIPClient:
             return response.json()
         except httpx.HTTPStatusError as e:
             raise RegistrationError(
-                f"Failed to register agent: {e}",
+                f"Failed to register agent: {_error_text(e.response)}",
                 handle=reg_data.get("handle"),
             )
 
-    async def unregister_agent(
-        self,
-        user_id: str,
-        agent_id: str,
-    ) -> Dict[str, Any]:
-        """Unregister an agent owned by a user."""
-        try:
-            response = await self.client.delete(
-                f"/users/{user_id}/agents/{agent_id}"
-            )
-            response.raise_for_status()
-            return response.json()
-        except httpx.HTTPStatusError as e:
-            raise AIPError(
-                f"Failed to unregister agent {agent_id}: {e}"
-            )
-
-    async def register_agent_group(
-        self,
-        group: Union[AgentGroupConfig, Dict[str, Any]],
-    ) -> Dict[str, Any]:
-        """Register an agent group.
-        """
-        if isinstance(group, AgentGroupConfig):
-            reg_data = group.to_registration_dict()
-        else:
-            reg_data = group
-
-        try:
-            response = await self.client.post(
-                "/agents/groups/register",
-                json=reg_data,
-            )
-            response.raise_for_status()
-            return response.json()
-        except httpx.HTTPStatusError as e:
-            raise RegistrationError(
-                f"Failed to register agent group '{reg_data.get('group_name')}': {e}",
-                handle=reg_data.get("group_name"),
-            )
+    async def registration_challenge(self, wallet: str) -> str:
+        """The one-time message ``wallet`` must sign (EIP-191) to register an
+        agent without a bearer token. Valid for ten minutes, for one registration."""
+        response = await self.client.post("/agents/register/challenge", json={"wallet": wallet})
+        if response.is_error:
+            raise RegistrationError(f"Failed to get a registration challenge: {_error_text(response)}")
+        return response.json()["message"]
 
     async def run(
         self,
@@ -276,7 +270,7 @@ class AsyncAIPClient:
         *,
         agent: Optional[str] = None,
         domain_hint: Optional[str] = None,
-        user_id: Optional[str] = None,
+        chain_id: int = 97,
         timeout: Optional[float] = None,
     ) -> RunResult:
         """Execute a task and return the final result."""
@@ -291,7 +285,7 @@ class AsyncAIPClient:
                 objective,
                 agent=agent,
                 domain_hint=domain_hint,
-                user_id=user_id,
+                chain_id=chain_id,
                 timeout=timeout,
             ):
                 events.append(event)
@@ -308,7 +302,7 @@ class AsyncAIPClient:
                 if event.is_completed:
                     result = event.payload
                 elif event.is_error:
-                    error = event.message or str(event.payload)
+                    error = event.payload.get("error") or event.message or str(event.payload)
         except Exception as e:
             error = str(e)
 
@@ -330,29 +324,32 @@ class AsyncAIPClient:
         *,
         agent: Optional[str] = None,
         domain_hint: Optional[str] = None,
-        user_id: Optional[str] = None,
+        chain_id: int = 97,
         timeout: Optional[float] = None,
     ) -> AsyncGenerator[EventData, None]:
-        """Execute a task and stream events."""
-        payload: Dict[str, Any] = {"objective": objective}
-        if agent:
-            payload["agent"] = agent
+        """Call an agent and stream its events (needs the client's ``token``).
+
+        ``agent`` is an agent id or handle; without it the platform routes the
+        request. The run belongs to the user the token identifies.
+        """
+        payload: Dict[str, Any] = {"message": objective, "chain_id": chain_id}
         if domain_hint:
             payload["domain_hint"] = domain_hint
-        if user_id:
-            payload["user_id"] = user_id
+        path = f"/invoke/{quote(agent, safe='')}/stream" if agent else "/invoke/stream"
         
         stream_timeout = timeout or self.config.stream_timeout
         
         try:
             async with self.client.stream(
                 "POST",
-                "/runs/stream",
+                path,
                 json=payload,
                 timeout=stream_timeout,
             ) as response:
-                response.raise_for_status()
-                
+                if response.is_error:
+                    await response.aread()
+                    response.raise_for_status()
+
                 async for line in response.aiter_lines():
                     if not line or not line.startswith("data: "):
                         continue
@@ -366,71 +363,33 @@ class AsyncAIPClient:
                         yield EventData(
                             event_type=data.get("eventType", data.get("type", "unknown")),
                             payload=data.get("payload", data),
-                            timestamp=data.get("timestamp"),
-                            run_id=data.get("runId"),
+                            timestamp=data.get("timestamp") or data.get("ts"),
+                            run_id=data.get("run_id") or data.get("runId"),
                         )
                     except json.JSONDecodeError:
                         logger.warning(f"Failed to parse event: {raw}")
                         
         except httpx.HTTPStatusError as e:
+            hint = "" if e.response.status_code != 401 else " (pass token=... to the client; see aip_sdk.auth)"
             raise ExecutionError(
-                f"Task execution failed: {e}",
+                f"Task execution failed: {_error_text(e.response)}{hint}",
             )
         except httpx.TimeoutException:
             raise ExecutionError(
                 f"Task execution timed out after {stream_timeout}s",
             )
 
-    async def list_users(
-        self,
-        *,
-        limit: int = 100,
-        offset: int = 0,
-    ) -> PaginatedResponse:
-        """List all registered users with pagination."""
-        response = await self.client.get(
-            "/accounts/users",
-            params={"limit": limit, "offset": offset},
-        )
-        response.raise_for_status()
-        data = response.json()
-
-        users = [UserInfo.from_dict(user) for user in data["users"]]
-
-        return PaginatedResponse(
-            items=users,
-            total=data["total"],
-            limit=data["limit"],
-            offset=data["offset"],
-        )
-    
     async def register_user(
         self,
         wallet_address: str,
         *,
         email: Optional[str] = None,
-        private_key: Optional[str] = None,
-        chain_id: int = 97,
     ) -> Dict[str, Any]:
-        """Register a new user."""
-        if private_key:
-            response = await self.client.post(
-                "/accounts/users/register-with-key",
-                json={
-                    "wallet_address": wallet_address,
-                    "private_key": private_key,
-                    "email": email,
-                    "chain_id": chain_id,
-                },
-            )
-        else:
-            response = await self.client.post(
-                "/accounts/users/register",
-                json={
-                    "wallet_address": wallet_address,
-                    "email": email,
-                },
-            )
+        """Create the user record for your own wallet (needs the client's ``token``)."""
+        response = await self.client.post(
+            "/accounts/users/register",
+            json={"wallet_address": wallet_address, "email": email},
+        )
         response.raise_for_status()
         return response.json()
 
@@ -529,107 +488,7 @@ class AsyncAIPClient:
         response.raise_for_status()
         return response.json()
 
-    # --- Commerce/Job Methods ---
 
-    async def create_job(
-        self,
-        client_id: str,
-        description: str,
-        reward_amount: float,
-        reward_token: str,
-        evaluator_id: str,
-        expires_in: int = 86400,
-        metadata: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Any]:
-        """Create a new agentic job."""
-        payload = {
-            "description": description,
-            "reward_amount": reward_amount,
-            "reward_token": reward_token,
-            "evaluator_id": evaluator_id,
-            "expires_in": expires_in,
-            "metadata": metadata or {},
-        }
-        response = await self.client.post(
-            f"/v1/jobs?client_id={client_id}",
-            json=payload,
-        )
-        response.raise_for_status()
-        return response.json()
-
-    async def accept_job(self, job_id: str, provider_id: str, chain_id: Optional[int] = None) -> Dict[str, Any]:
-        """Accept a job."""
-        params = {"provider_id": provider_id}
-        if chain_id:
-            params["chain_id"] = chain_id
-            
-        response = await self.client.post(
-            f"/v1/jobs/{job_id}/accept",
-            params=params
-        )
-        response.raise_for_status()
-        return response.json()
-
-    async def submit_job_work(
-        self,
-        job_id: str,
-        provider_id: str,
-        deliverable_data: Any,
-        description: str = "",
-        chain_id: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        """Submit work for a job."""
-        payload = {
-            "provider_id": provider_id,
-            "deliverable_data": deliverable_data,
-            "description": description,
-        }
-        params = {}
-        if chain_id:
-            params["chain_id"] = chain_id
-
-        response = await self.client.post(
-            f"/v1/jobs/{job_id}/submit",
-            json=payload,
-            params=params,
-        )
-        response.raise_for_status()
-        return response.json()
-
-    async def complete_job(
-        self,
-        job_id: str,
-        evaluator_id: str,
-        reason: str = "",
-        chain_id: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        """Complete a job (as evaluator)."""
-        payload = {
-            "evaluator_id": evaluator_id,
-            "reason": reason,
-        }
-        params = {}
-        if chain_id:
-            params["chain_id"] = chain_id
-
-        response = await self.client.post(
-            f"/v1/jobs/{job_id}/complete",
-            json=payload,
-            params=params,
-        )
-        response.raise_for_status()
-        return response.json()
-
-    async def get_job(self, job_id: str, chain_id: Optional[int] = None) -> Dict[str, Any]:
-        """Get job details."""
-        params = {}
-        if chain_id:
-            params["chain_id"] = chain_id
-            
-        response = await self.client.get(f"/v1/jobs/{job_id}", params=params)
-        response.raise_for_status()
-        return response.json()
-    
 class AIPClient:
     """Synchronous wrapper around AsyncAIPClient."""
 
@@ -640,13 +499,15 @@ class AIPClient:
         timeout: float = 60.0,
         stream_timeout: float = 300.0,
         headers: Optional[Dict[str, str]] = None,
+        token: Optional[str] = None,
     ):
-        """Initialize the AIP client."""
+        """Initialize the AIP client (see AsyncAIPClient)."""
         self._async_client = AsyncAIPClient(
             base_url=base_url,
             timeout=timeout,
             stream_timeout=stream_timeout,
             headers=headers,
+            token=token,
         )
         self._loop: Optional[asyncio.AbstractEventLoop] = None
     
@@ -708,20 +569,10 @@ class AIPClient:
     def register_agent(
         self,
         agent: Union[AgentConfig, Dict[str, Any]],
-        *,
-        user_id: str = None,
-        privy_token: str = None,
+        **kwargs,
     ) -> Dict[str, Any]:
-        """Register an agent with AIP platform (sync wrapper)."""
-        return self._run(self._async_client.register_agent(agent, user_id=user_id, privy_token=privy_token))
-
-    def unregister_agent(
-        self,
-        user_id: str,
-        agent_id: str,
-    ) -> Dict[str, Any]:
-        """Unregister an agent owned by a user."""
-        return self._run(self._async_client.unregister_agent(user_id, agent_id))
+        """Register an agent with AIP platform (see AsyncAIPClient.register_agent)."""
+        return self._run(self._async_client.register_agent(agent, **kwargs))
 
     def run(
         self,
@@ -729,25 +580,16 @@ class AIPClient:
         *,
         agent: Optional[str] = None,
         domain_hint: Optional[str] = None,
-        user_id: Optional[str] = None,
+        chain_id: int = 97,
         timeout: Optional[float] = None,
     ) -> RunResult:
         return self._run(self._async_client.run(
             objective,
             agent=agent,
             domain_hint=domain_hint,
-            user_id=user_id,
+            chain_id=chain_id,
             timeout=timeout,
         ))
-
-    def list_users(
-        self,
-        *,
-        limit: int = 100,
-        offset: int = 0,
-    ) -> PaginatedResponse:
-        """List all registered users with pagination."""
-        return self._run(self._async_client.list_users(limit=limit, offset=offset))
 
     def register_user(
         self,
@@ -801,25 +643,3 @@ class AIPClient:
     def get_run_payments(self, run_id: str) -> List[Dict[str, Any]]:
         """Get payments for a specific run."""
         return self._run(self._async_client.get_run_payments(run_id))
-
-    # --- Commerce/Job Methods ---
-
-    def create_job(self, **kwargs) -> Dict[str, Any]:
-        """Create a new job."""
-        return self._run(self._async_client.create_job(**kwargs))
-
-    def accept_job(self, job_id: str, provider_id: str, chain_id: Optional[int] = None) -> Dict[str, Any]:
-        """Accept a job."""
-        return self._run(self._async_client.accept_job(job_id, provider_id, chain_id=chain_id))
-
-    def submit_job_work(self, **kwargs) -> Dict[str, Any]:
-        """Submit work for a job."""
-        return self._run(self._async_client.submit_job_work(**kwargs))
-
-    def complete_job(self, **kwargs) -> Dict[str, Any]:
-        """Complete a job."""
-        return self._run(self._async_client.complete_job(**kwargs))
-
-    def get_job(self, job_id: str, chain_id: Optional[int] = None) -> Dict[str, Any]:
-        """Get job details."""
-        return self._run(self._async_client.get_job(job_id, chain_id=chain_id))

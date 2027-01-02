@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 from a2a.types import Message
 from pydantic import BaseModel, Field
+
+from aip_sdk.messaging.types import AIP_METADATA_KEY
 
 
 class PaymentContextData(BaseModel):
@@ -93,8 +94,50 @@ class AIPContext(BaseModel):
         )
 
 
-# Metadata key for AIP context in A2A messages
-AIP_CONTEXT_KEY = "aip_context"
+# AIP metadata travels under one key, "_aip" (see aip-spec). Older SDKs sent the
+# caller context under "aip_context"; it is still read, never written.
+AIP_CONTEXT_KEY = AIP_METADATA_KEY
+LEGACY_CONTEXT_KEY = "aip_context"
+
+
+def _to_wire(ctx: AIPContext, existing: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """AIPContext as ``_aip`` metadata; what the schema has no field for goes in ``custom``."""
+    existing = existing or {}
+    custom = {**existing.get("custom", {}), **ctx.metadata}
+    if ctx.payment_context:
+        custom["payment_context"] = ctx.payment_context.to_dict()
+    if ctx.event_bus_id:
+        custom["event_bus_id"] = ctx.event_bus_id
+    wire = {
+        "payment_authorized": True,
+        **existing,
+        "run_id": ctx.run_id,
+        "caller_id": ctx.caller_agent,
+        "caller_chain": ctx.caller_chain,
+    }
+    if ctx.memory_scope:
+        wire["memory_scope"] = ctx.memory_scope
+    if custom:
+        wire["custom"] = custom
+    return wire
+
+
+def _from_metadata(metadata: Optional[Dict[str, Any]]) -> Optional[AIPContext]:
+    metadata = metadata or {}
+    wire = metadata.get(AIP_METADATA_KEY)
+    if wire:
+        custom = dict(wire.get("custom") or {})
+        return AIPContext.from_dict({
+            "run_id": wire["run_id"],
+            "caller_agent": wire["caller_id"],
+            "caller_chain": wire.get("caller_chain") or [],
+            "memory_scope": wire.get("memory_scope"),
+            "payment_context": custom.pop("payment_context", None),
+            "event_bus_id": custom.pop("event_bus_id", None),
+            "metadata": custom,
+        })
+    legacy = metadata.get(LEGACY_CONTEXT_KEY)
+    return AIPContext.from_dict(legacy) if legacy else None
 
 
 def wrap_message(
@@ -102,44 +145,24 @@ def wrap_message(
     aip_context: AIPContext,
 ) -> Message:
     """Embed AIP context into an A2A message's metadata."""
-    existing_metadata = message.metadata or {}
-    new_metadata = {
-        **existing_metadata,
-        AIP_CONTEXT_KEY: aip_context.to_dict(),
-    }
-
-    return Message(
-        message_id=message.message_id or str(uuid.uuid4()),
-        role=message.role,
-        parts=message.parts,
-        metadata=new_metadata,
-    )
+    metadata = dict(message.metadata or {})
+    metadata.pop(LEGACY_CONTEXT_KEY, None)
+    metadata[AIP_METADATA_KEY] = _to_wire(aip_context, metadata.get(AIP_METADATA_KEY))
+    return message.model_copy(update={"metadata": metadata})
 
 
 def unwrap_message(message: Message) -> Tuple[Message, Optional[AIPContext]]:
-    """Extract AIP context from an A2A message."""
+    """The message without its AIP metadata, and the context it carried."""
+    context = _from_metadata(message.metadata)
     if not message.metadata:
         return message, None
-
-    metadata = message.metadata.copy()
-    aip_data = metadata.pop(AIP_CONTEXT_KEY, None)
-
-    clean_message = Message(
-        message_id=message.message_id or str(uuid.uuid4()),
-        role=message.role,
-        parts=message.parts,
-        metadata=metadata or None,
-    )
-
-    aip_context = AIPContext.from_dict(aip_data) if aip_data else None
-
-    return clean_message, aip_context
+    metadata = {
+        k: v for k, v in message.metadata.items()
+        if k not in (AIP_METADATA_KEY, LEGACY_CONTEXT_KEY)
+    }
+    return message.model_copy(update={"metadata": metadata or None}), context
 
 
 def extract_aip_context(message: Message) -> Optional[AIPContext]:
     """Extract AIP context from message without modifying it."""
-    if not message.metadata:
-        return None
-
-    aip_data = message.metadata.get(AIP_CONTEXT_KEY)
-    return AIPContext.from_dict(aip_data) if aip_data else None
+    return _from_metadata(message.metadata)
