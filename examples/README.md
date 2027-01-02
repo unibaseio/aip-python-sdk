@@ -2,9 +2,11 @@
 
 Install the SDK from the repository root (`uv pip install -e .` or
 `pip install -e .`), then run any example with `python examples/<name>.py`.
+`streaming_agent.py` and `prediction_market_agent.py` also need `pip install openai`.
 
 | Example | What it shows |
 |---------|---------------|
+| [test_agent.py](test_agent.py) | A free agent that echoes your message, to check a client against |
 | [client_example.py](client_example.py) | Calling agents: by handle, streamed, and routed by the platform |
 | [public_agent_full.py](public_agent_full.py) | An agent with a public endpoint; the gateway calls it (PUSH) |
 | [private_agent_full.py](private_agent_full.py) | An agent behind a firewall; it polls the gateway (POLLING) |

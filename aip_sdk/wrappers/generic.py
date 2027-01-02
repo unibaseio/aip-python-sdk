@@ -51,47 +51,8 @@ logger = get_logger("wrappers.generic")
 def parse_agent_message(message: Message) -> AgentMessage:
     """Parse an A2A Message into AgentMessage format."""
 
-    print(f"DEBUG parse_agent_message: message type = {type(message)}")
-    print(f"DEBUG parse_agent_message: hasattr parts = {hasattr(message, 'parts')}")
-    if hasattr(message, 'parts'):
-        print(f"DEBUG parse_agent_message: message.parts type = {type(message.parts)}")
-        print(f"DEBUG parse_agent_message: message.parts length = {len(message.parts) if message.parts else 0}")
+    text = get_message_text(message, delimiter=" ")
 
-    text_parts = []
-
-    # message.parts should be a list of Part objects (RootModel wrappers)
-    # Each Part.root gives us the actual TextPart | FilePart | DataPart
-    if hasattr(message, 'parts') and message.parts:
-        for i, part in enumerate(message.parts):
-            print(f"DEBUG parse_agent_message: part[{i}] type = {type(part)}")
-            print(f"DEBUG parse_agent_message: part[{i}] hasattr root = {hasattr(part, 'root')}")
-
-            # Part is a RootModel, access .root to get the actual part object
-            if hasattr(part, 'root'):
-                actual_part = part.root
-                print(f"DEBUG parse_agent_message: actual_part type = {type(actual_part)}")
-            else:
-                actual_part = part
-                print(f"DEBUG parse_agent_message: using part directly, type = {type(actual_part)}")
-
-            # Check if it's a TextPart by checking for 'text' attribute and 'kind' == 'text'
-            print(f"DEBUG parse_agent_message: hasattr kind = {hasattr(actual_part, 'kind')}")
-            if hasattr(actual_part, 'kind'):
-                print(f"DEBUG parse_agent_message: actual_part.kind = {actual_part.kind}")
-
-            if hasattr(actual_part, 'kind') and actual_part.kind == 'text':
-                print(f"DEBUG parse_agent_message: hasattr text = {hasattr(actual_part, 'text')}")
-                if hasattr(actual_part, 'text'):
-                    text_val = actual_part.text
-                    print(f"DEBUG parse_agent_message: text value = {text_val}")
-                    print(f"DEBUG parse_agent_message: text type = {type(text_val)}")
-                    if isinstance(text_val, str):
-                        text_parts.append(text_val)
-                        print(f"DEBUG parse_agent_message: appended text to text_parts")
-
-    text = " ".join(text_parts)
-    print(f"DEBUG parse_agent_message: final extracted text = '{text}'")
-    
     # Logic similar to AgentMessage.from_a2a_message
     try:
         data = json.loads(text)
